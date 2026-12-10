@@ -713,6 +713,145 @@ function LiveStudentRoom({ onClose }: { onClose: () => void }) {
   )
 }
 
+// ═══════════════════════════════════════════════════════════
+// 현장 면접 입장 — 로그인한 학생이 지원 대학 · 학과 · 전형을 고르고 입장
+//   입장하면 학원 대기실 채널(live-mock-lobby-{학원 id})에 이름과 학교가 올라가고,
+//   원장 진행 화면의 자리가 저절로 채워진다. 그다음은 원래 쓰던 카메라·마이크 대기 화면.
+// ═══════════════════════════════════════════════════════════
+function LiveJoin({ student, academyId, onClose }: { student: any; academyId?: string; onClose: () => void }) {
+  const [idx, setIdx] = useState<Record<string, Record<string, Record<string, number>>>>({})
+  const [loading, setLoading] = useState(true)
+  const [univ, setUniv] = useState('')
+  const [major, setMajor] = useState('')
+  const [track, setTrack] = useState('')
+  const [joined, setJoined] = useState(false)
+  const [teacherOn, setTeacherOn] = useState(false)
+  const [err, setErr] = useState('')
+  const lobbyRef = useRef<any>(null)
+
+  // 기출문제가 있는 대학 → 학과 → 전형 (원장 화면과 같은 목록)
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      const m: Record<string, Record<string, Record<string, number>>> = {}
+      const add = (u: string, mj: string, t: string, n: number) => {
+        if (!u || !mj) return
+        m[u] ??= {}; m[u][mj] ??= {}
+        m[u][mj][t || '전형 미지정'] = (m[u][mj][t || '전형 미지정'] ?? 0) + n
+      }
+      const { data: v, error: vErr } = await supabase.from('past_question_targets')
+        .select('university, major, admission_type, n').range(0, 9999)
+      if (!vErr && v) {
+        v.forEach((r: any) => add((r.university ?? '').trim(), (r.major ?? '').trim(), (r.admission_type ?? '').trim(), Number(r.n) || 0))
+      } else {
+        for (let from = 0; from < 100000; from += 1000) {
+          const { data, error } = await supabase.from('past_questions')
+            .select('university, major, admission_type').range(from, from + 999)
+          if (error || !data?.length) break
+          data.forEach((r: any) => add((r.university ?? '').trim(), (r.major ?? '').trim(), (r.admission_type ?? '').trim(), 1))
+          if (data.length < 1000) break
+        }
+      }
+      if (!alive) return
+      setIdx(m)
+      setLoading(false)
+    })()
+    return () => { alive = false }
+  }, [])
+
+  // 나갈 때 대기실에서 빠짐
+  useEffect(() => () => {
+    if (lobbyRef.current) { void lobbyRef.current.untrack?.(); void supabase.removeChannel(lobbyRef.current) }
+  }, [])
+
+  const univs = useMemo(() => Object.keys(idx).sort((a, b) => a.localeCompare(b)), [idx])
+  const majors = univ ? Object.keys(idx[univ] ?? {}).sort((a, b) => a.localeCompare(b)) : []
+  const tracks = univ && major ? Object.keys(idx[univ]?.[major] ?? {}).sort((a, b) => a.localeCompare(b)) : []
+
+  const enter = async () => {
+    setErr('')
+    if (!academyId) { setErr('학원 정보를 찾지 못했어요. 다시 로그인해 주세요.'); return }
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) { setErr('로그인 정보를 확인할 수 없어요. 다시 로그인해 주세요.'); return }
+    const ch = supabase.channel(`live-mock-lobby-${academyId}`, { config: { presence: { key: user.id } } })
+    ch.on('presence', { event: 'sync' }, () => {
+      const st = ch.presenceState() as Record<string, any[]>
+      setTeacherOn(Object.values(st).some(list => list.some((x: any) => x.role === 'teacher')))
+    })
+    ch.subscribe((status: string) => {
+      if (status === 'SUBSCRIBED') {
+        void ch.track({
+          role: 'student', id: user.id, name: student?.name ?? '', grade: student?.grade ?? '', school: student?.school ?? '',
+          univ, major, track, at: Date.now(),
+        })
+      }
+    })
+    lobbyRef.current = ch
+    setJoined(true)
+  }
+
+  // 입장 뒤 — 원래 쓰던 카메라·마이크 대기 화면 (위에 원장 화면 연결 상태만 살짝)
+  if (joined) {
+    return (
+      <>
+        <LiveStudentRoom onClose={onClose} />
+        <div className="fixed left-1/2 -translate-x-1/2 bottom-4 z-[110] px-4 py-2 rounded-full text-[12.5px] font-bold shadow-lg"
+          style={teacherOn ? { background: '#ECFDF5', color: '#047857' } : { background: '#FFFBEB', color: '#92400E' }}>
+          {teacherOn ? `원장님 화면에 들어갔어요 · ${univ} ${major}` : '원장님 화면이 열리면 자동으로 들어가요'}
+        </div>
+      </>
+    )
+  }
+
+  const sel = 'w-full h-14 rounded-xl border border-slate-300 bg-white px-4 text-[16px] disabled:bg-slate-50 disabled:text-slate-400'
+  return (
+    <div className="fixed inset-0 z-[100] flex flex-col font-sans overflow-y-auto" style={{ background: '#F8FAFC', color: '#0F172A' }}>
+      <div className="flex items-center justify-between px-5 pt-5">
+        <div className="text-[16px] font-extrabold">현장 면접 입장</div>
+        <button onClick={onClose} className="h-10 px-4 rounded-xl border text-[14px] font-semibold"
+          style={{ borderColor: '#CBD5E1', color: '#475569', background: '#fff' }}>나가기</button>
+      </div>
+      <div className="flex-1 w-full max-w-[420px] mx-auto px-5 py-5 flex flex-col gap-4">
+        <div className="rounded-2xl bg-white border border-slate-200 px-5 py-5 flex flex-col gap-1.5">
+          <div className="text-[13.5px] font-bold" style={{ color: THEME.accent }}>{student?.name ? `${student.name} 학생` : ''}</div>
+          <div className="text-[21px] font-extrabold leading-[1.4]">오늘 면접 볼 학교를<br />골라 주세요</div>
+          <div className="text-[14px] text-slate-500">고른 학교의 기출문제로 질문이 나와요.</div>
+        </div>
+
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[14px] font-semibold text-slate-600">지원 대학</span>
+          <select value={univ} onChange={e => { setUniv(e.target.value); setMajor(''); setTrack('') }} disabled={loading} className={sel}>
+            <option value="">{loading ? '대학 불러오는 중…' : `대학 선택 (${univs.length}곳)`}</option>
+            {univs.map(u => <option key={u} value={u}>{u}</option>)}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[14px] font-semibold text-slate-600">학과</span>
+          <select value={major} onChange={e => { setMajor(e.target.value); setTrack('') }} disabled={!univ} className={sel}>
+            <option value="">학과 선택</option>
+            {majors.map(m => <option key={m} value={m}>{m}</option>)}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[14px] font-semibold text-slate-600">전형</span>
+          <select value={track} onChange={e => setTrack(e.target.value)} disabled={!major} className={sel}>
+            <option value="">전형 전체</option>
+            {tracks.map(t => <option key={t} value={t}>{t} (기출 {idx[univ][major][t]}개)</option>)}
+          </select>
+        </label>
+
+        {err && <div className="rounded-xl px-4 py-3 text-[14px] bg-red-50 text-red-700">{err}</div>}
+        <div className="flex-1" />
+        <button onClick={enter} disabled={!univ || !major}
+          className="w-full h-14 rounded-2xl text-white text-[17px] font-extrabold disabled:opacity-40"
+          style={{ background: THEME.accent, boxShadow: `0 6px 16px ${THEME.accentShadow}` }}>
+          입장하기
+        </button>
+      </div>
+    </div>
+  )
+}
+
 export default function MockExam({ student: studentProp }: { student?: any }) {
   const { data: myProfile } = useMyProfile()
   const student = myProfile || studentProp || {}
@@ -1382,7 +1521,7 @@ export default function MockExam({ student: studentProp }: { student?: any }) {
 
   return (
     <div className="flex flex-col h-full overflow-hidden px-6 py-5 gap-4">
-      {liveRoom && <LiveStudentRoom onClose={() => setLiveRoom(false)} />}
+      {liveRoom && <LiveJoin student={student} academyId={academy?.academyId} onClose={() => setLiveRoom(false)} />}
 
       {/* 현장 면접 대기 — 학원에서 선생님과 면접 볼 때 내 핸드폰으로 녹음 */}
       {!selExamId && (

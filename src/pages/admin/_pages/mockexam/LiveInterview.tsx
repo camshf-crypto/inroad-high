@@ -6,9 +6,12 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
+import { useAtomValue } from 'jotai'
+import { academyState } from '@/lib/auth/atoms'
 import { useAcademyStudents } from '@/pages/admin/_hooks/useAcademyStudents'
 import { useCreateMockExam, useOpenMockExam } from '@/pages/admin/_hooks/useHighMockExam'
 import { getFixedQuestions } from '@/lib/mockExam/fixedQuestions'
+import MockOverallReport from '@/components/MockOverallReport'
 
 const MAX_STUDENTS = 6
 const EXTRA_COMMON = [
@@ -114,6 +117,53 @@ async function updateExam(id: string, patch: Record<string, any>) {
 }
 
 // 질문 출처 + 개수 고르기 (생기부 예상질문 / 기출문제)
+// 지원 대학 고르기 — 누르면 전체 목록이 쭉 나오고, 글자를 치면 그 글자로 걸러짐
+function UnivPicker({ value, list, loading, label, onPick }: {
+  value: string
+  list: string[]
+  loading: boolean
+  label: string
+  onPick: (u: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [q, setQ] = useState('')
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const close = (e: MouseEvent) => { if (box.current && !box.current.contains(e.target as Node)) { setOpen(false); setQ('') } }
+    document.addEventListener('mousedown', close)
+    return () => document.removeEventListener('mousedown', close)
+  }, [open])
+  const shown = q.trim() ? list.filter(u => u.includes(q.trim())) : list
+  const pick = (u: string) => { onPick(u); setOpen(false); setQ('') }
+  return (
+    <div ref={box} className="relative min-w-0">
+      <input value={open ? q : value} aria-label={label}
+        onFocus={() => { setOpen(true); setQ('') }}
+        onChange={e => { setQ(e.target.value); setOpen(true) }}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && shown.length) { e.preventDefault(); pick(shown[0]) }
+          if (e.key === 'Escape') { setOpen(false); setQ(''); (e.target as HTMLInputElement).blur() }
+        }}
+        placeholder={loading ? '대학 불러오는 중…' : open && value ? `${value} · 검색` : '지원 대학 (검색)'}
+        className="h-10 w-full border border-slate-300 rounded-lg pl-2.5 pr-7 text-[13px] bg-white" />
+      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-slate-500">▼</span>
+      {open && (
+        <div className="absolute z-30 left-0 top-11 w-[260px] max-h-[320px] overflow-y-auto bg-white border border-slate-200 rounded-xl shadow-lg py-1">
+          <div className="px-3 py-1.5 text-[11px] text-slate-400">{loading ? '불러오는 중…' : `기출이 있는 대학 ${shown.length}곳`}</div>
+          {shown.map(u => (
+            <button key={u} type="button" onMouseDown={e => { e.preventDefault(); pick(u) }}
+              className={`w-full text-left px-3 py-2 text-[13px] hover:bg-blue-50 ${u === value ? 'font-bold text-blue-700 bg-blue-50/60' : 'text-slate-800'}`}>
+              {u}
+            </button>
+          ))}
+          {!loading && shown.length === 0 && <div className="px-3 py-3 text-[12.5px] text-slate-400">'{q}' 이(가) 들어간 대학이 없어요</div>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SrcPicker({ src, sgHave, pastHave, onChange }: { src: Src; sgHave?: number; pastHave?: number; onChange: (p: Partial<Src>) => void }) {
   const items = [
     { key: 'sg' as const, nKey: 'sgN' as const, label: '생기부 예상질문' },
@@ -214,7 +264,7 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
   const period = `${today.getMonth() + 1}월 ${today.getDate()}일`
   // ───────── 준비 ─────────
   const { data: academyStudents = [] } = useAcademyStudents('high') as any
-  const candidates = useMemo(
+  const gradeStudents = useMemo(
     () => (academyStudents as any[]).filter(s => (s.grade ?? '') === grade).sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '')),
     [academyStudents, grade],
   )
@@ -228,6 +278,40 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
   })
   const tgOf = (id: string): Target => targets[id] ?? { univ: '', major: '', track: '' }
   const setTg = (id: string, patch: Partial<Target>) => setTargets(t => ({ ...t, [id]: { ...tgOf(id), ...patch } }))
+
+  // ── 학원 대기실 — 학생이 핸드폰에서 로그인 → 현장 면접 대기 → 학교 고르고 입장하면 자리가 저절로 채워짐 ──
+  const academy = useAtomValue(academyState)
+  const [lobby, setLobby] = useState<Record<string, any>>({})        // 지금 핸드폰으로 입장해 있는 학생
+  const [joinedInfo, setJoinedInfo] = useState<Record<string, any>>({}) // 한 번이라도 입장한 학생 (다른 학년도)
+  const lobbySeen = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    const aid = academy?.academyId
+    if (step !== 'setup' || !aid) return
+    const ch = supabase.channel(`live-mock-lobby-${aid}`, { config: { presence: { key: 'teacher' } } })
+    ch.on('presence', { event: 'sync' }, () => {
+      const st = ch.presenceState() as Record<string, any[]>
+      const now: Record<string, any> = {}
+      Object.values(st).forEach(list => list.forEach((x: any) => { if (x?.role === 'student' && x.id) now[x.id] = x }))
+      setLobby(now)
+      Object.values(now).forEach((x: any) => {
+        const key = `${x.id}:${x.at ?? ''}`
+        if (lobbySeen.current.has(key)) return
+        lobbySeen.current.add(key)
+        setJoinedInfo(j => ({ ...j, [x.id]: { id: x.id, name: x.name, grade: x.grade, school: x.school } }))
+        setPicked(p => (p.includes(x.id) || p.length >= MAX_STUDENTS ? p : [...p, x.id]))
+        setTargets(t => ({ ...t, [x.id]: { univ: x.univ ?? '', major: x.major ?? '', track: x.track ?? '' } }))
+      })
+    })
+    ch.subscribe((status: string) => { if (status === 'SUBSCRIBED') void ch.track({ role: 'teacher' }) })
+    return () => { void ch.untrack(); void supabase.removeChannel(ch) }
+  }, [step, academy?.academyId])
+
+  // 화면에 보이는 학생 = 핸드폰으로 입장한 학생(먼저) + 이 학년 학생
+  const candidates = useMemo(() => {
+    const extra = Object.values(joinedInfo).filter((j: any) => !gradeStudents.some((g: any) => g.id === j.id))
+    const all = [...gradeStudents.map((g: any) => joinedInfo[g.id] ? { ...joinedInfo[g.id], ...g } : g), ...extra]
+    return all.sort((a: any, b: any) => (joinedInfo[b.id] ? 1 : 0) - (joinedInfo[a.id] ? 1 : 0) || (a.name ?? '').localeCompare(b.name ?? ''))
+  }, [gradeStudents, joinedInfo])
   // ── 기출문제 목록 (past_questions) : 대학 → 학과 → 전형 → 개수 ──
   const [pastIdx, setPastIdx] = useState<Record<string, Record<string, Record<string, number>>>>({})
   const [pastLoading, setPastLoading] = useState(true)
@@ -274,7 +358,6 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
     setPicked(p => (p.includes(id) ? p.filter(x => x !== id) : p.length >= MAX_STUDENTS ? p : [...p, id]))
   }
   // 지난 현장 모의면접에서 적어 둔 대학·학과·전형이 있으면 채워 둠
-  const [prefilled, setPrefilled] = useState<Record<string, boolean>>({})
 
   // ── 이어서 하기: 목록에서 넘겨받은 기록 + 오늘 같은 조 이름으로 이미 시작한 기록 ──
   const sessionLabel = `${period}${group.trim() ? ' ' + group.trim() : ''}`
@@ -300,23 +383,7 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
     return resumeMode === 'resume' ? todayExams[id] ?? null : null
   }
   const resumableNames = picked.filter(id => todayExams[id] && !(resumeExams ?? []).some(e => e.student_id === id))
-  useEffect(() => {
-    const need = picked.filter(id => !prefilled[id])
-    if (!need.length) return
-    void (async () => {
-      const { data } = await supabase.from('high_mock_exam')
-        .select('student_id, target_univ, target_major, interview_type, live_at')
-        .in('student_id', need).not('live_at', 'is', null)
-        .order('live_at', { ascending: false })
-      const seen: Record<string, boolean> = {}
-      ;(data ?? []).forEach((e: any) => {
-        if (seen[e.student_id] || !e.target_univ) return
-        seen[e.student_id] = true
-        setTargets(t => (t[e.student_id] ? t : { ...t, [e.student_id]: { univ: e.target_univ ?? '', major: e.target_major ?? '', track: e.interview_type ?? '' } }))
-      })
-      setPrefilled(p => { const n = { ...p }; need.forEach(id => { n[id] = true }); return n })
-    })()
-  }, [picked])
+  // 지원 대학 · 학과 · 전형은 매번 빈칸에서 시작 (지난 면접 값을 자동으로 넣지 않음 · 이어서 하기만 예외)
 
   // 학생별 질문 출처 — 생기부 면접 학교는 생기부 예상질문, 기출만 보는 학교는 기출만
   const [srcs, setSrcs] = useState<Record<string, Src>>({})
@@ -994,6 +1061,49 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
     }
   }
 
+  // ───────── 종합 진단 — 학생 한 명의 면접 전체를 한 번에 (mock-overall-analyze) ─────────
+  const [overall, setOverall] = useState<Record<string, any>>({})
+  const [overallBusy, setOverallBusy] = useState('')
+  const [overallOpen, setOverallOpen] = useState('')
+  const overallOf = (s: Seat) => overall[s.student.id] ?? s.exam?.overall_analysis ?? null
+  const makeOverall = async (s: Seat) => {
+    const mains = [...liveDone(s)].sort((a, b) => (a.order || 0) - (b.order || 0))
+    if (!mains.length) { alert('받아 적은 답변이 없어요.'); return }
+    setOverallBusy(s.student.id)
+    try {
+      const items = mains.map((r, i) => ({
+        no: i + 1,
+        type: r.type || '',
+        question: r.question_text || '',
+        answer: r.student_answer || '',
+        tails: s.tails.filter(t => t.parent_id === r.id && t.student_answer)
+          .sort((a, b) => (a.tail_index || 0) - (b.tail_index || 0))
+          .map(t => ({ question: t.question_text || '', answer: t.student_answer || '' })),
+      }))
+      const tg = tgOf(s.student.id)
+      const { data, error } = await supabase.functions.invoke('mock-overall-analyze', {
+        body: {
+          university: tg.univ || s.exam?.target_univ || '',
+          department: tg.major || s.exam?.target_major || '',
+          studentId: s.student.id,
+          items,
+        },
+      })
+      if (error) throw error
+      if (!data?.success) throw new Error(data?.error || '종합 진단 실패')
+      const now = new Date().toISOString()
+      await updateExam(s.exam.id, { overall_analysis: data.overall, overall_analyzed_at: now })
+      setOverall(m => ({ ...m, [s.student.id]: data.overall }))
+      patchStudent(s.student.id, x => ({ ...x, exam: { ...x.exam, overall_analysis: data.overall, overall_analyzed_at: now } }))
+      setOverallOpen(s.student.id)
+    } catch (e: any) {
+      alert(`종합 진단 실패: ${e.message || e}`)
+    } finally {
+      setOverallBusy('')
+    }
+  }
+  const overallSeat = overallOpen ? seats.find(x => x.student.id === overallOpen) ?? null : null
+
   const mmss = (n: number) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`
   const tagChip = (t: string) =>
     t === '생기부' ? 'bg-blue-100 text-blue-700' : t.startsWith('꼬리') ? 'bg-amber-100 text-amber-800' : t === '자기소개' ? 'bg-slate-100 text-slate-600' : 'bg-violet-100 text-violet-700'
@@ -1056,6 +1166,13 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
                           {busy ? ` · AI 정리 중 ${busy}` : ''}{failed ? ` · 실패 ${failed}` : ''}
                         </div>
                       </div>
+                      {done.length > 0 && (
+                        <button onClick={() => (overallOf(s) ? setOverallOpen(s.student.id) : makeOverall(s))}
+                          disabled={!!overallBusy || busy > 0}
+                          className="h-10 px-3 rounded-lg border border-blue-300 bg-blue-50 text-[13px] font-bold text-blue-700 disabled:opacity-40">
+                          {overallBusy === s.student.id ? '종합 진단 만드는 중… (20~40초)' : overallOf(s) ? '종합 진단 보기' : '종합 진단 만들기'}
+                        </button>
+                      )}
                       {done.length === 0 ? (
                         <span className="text-[12.5px] text-slate-400">답한 질문 없음</span>
                       ) : allSent || sentIds[s.student.id] ? (
@@ -1093,6 +1210,25 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
           </div>
         )}
 
+        {/* ═════ 종합 진단 — 학생 한 명 면접 전체 ═════ */}
+        {overallSeat && overallOf(overallSeat) && (
+          <div className="fixed inset-0 z-[120] bg-slate-900/50 flex items-start justify-center overflow-y-auto p-4">
+            <div className="w-full max-w-[880px] mt-6 mb-10 bg-slate-50 rounded-2xl p-5 flex flex-col gap-4 shadow-2xl">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="text-[18px] font-extrabold">{overallSeat.student.name} · 종합 진단</div>
+                <div className="flex gap-1.5">
+                  <button onClick={() => makeOverall(overallSeat)} disabled={!!overallBusy}
+                    className="h-10 px-3 rounded-lg border border-slate-300 bg-white text-[13px] font-semibold text-slate-700 disabled:opacity-40">
+                    {overallBusy === overallSeat.student.id ? '다시 만드는 중…' : '다시 만들기'}
+                  </button>
+                  <button onClick={() => setOverallOpen('')} className="h-10 px-4 rounded-lg bg-slate-900 text-white text-[13px] font-bold">닫기</button>
+                </div>
+              </div>
+              <MockOverallReport data={overallOf(overallSeat)} name={overallSeat.student.name} />
+            </div>
+          </div>
+        )}
+
         {/* ═════ 준비 ═════ */}
         {step === 'setup' && (resumeExams?.length ?? 0) > 0 && !autoFailed && (
           <div className="bg-white border border-slate-200 rounded-2xl py-20 flex flex-col items-center gap-3">
@@ -1104,40 +1240,54 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
 
         {step === 'setup' && (!(resumeExams?.length) || autoFailed) && (
           <div className="flex flex-col gap-4 max-w-[1000px]">
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col gap-3">
+            {/* 오늘 면접 자리 — 학생이 핸드폰으로 입장하면 1번부터 저절로 채워짐 */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col gap-4">
               <div className="flex items-center justify-between gap-3 flex-wrap">
-                <div className="text-[16px] font-bold">오늘 면접 볼 학생 ({grade})</div>
-                <div className="text-[14px] font-bold text-blue-700">{picked.length} / {MAX_STUDENTS}명</div>
+                <div className="flex flex-col gap-1">
+                  <div className="text-[17px] font-extrabold">오늘 면접 자리 <span className="text-blue-700">{picked.length} / {MAX_STUDENTS}</span></div>
+                  <div className="text-[12.5px] text-slate-500">
+                    학생 핸드폰: 비커스 로그인 → <b className="text-slate-700">면접 모의고사</b> → <b className="text-slate-700">현장 면접 대기</b> → 학교 고르고 <b className="text-slate-700">입장하기</b>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 text-[13px] font-bold px-3 py-1.5 rounded-full"
+                  style={academy?.academyId ? { background: '#ECFDF5', color: '#047857' } : { background: '#FFFBEB', color: '#92400E' }}>
+                  <span className="w-2.5 h-2.5 rounded-full" style={{ background: academy?.academyId ? '#10B981' : '#F59E0B' }} />
+                  {academy?.academyId ? `대기실 열림 · 핸드폰 ${Object.keys(lobby).length}명 입장` : '학원 정보를 찾지 못했어요 · 다시 로그인해 주세요'}
+                </div>
               </div>
-              <div className="text-[12.5px] text-slate-500">고른 순서대로 1~{MAX_STUDENTS}번 칸이 돼요. 학생마다 지원 대학 → 학과 → 전형을 먼저 고르면 질문을 고를 수 있어요. (기출문제가 있는 대학·학과만 나와요)</div>
-              <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))' }}>
-                {candidates.map(c => {
-                  const idx = picked.indexOf(c.id)
-                  const on = idx >= 0
-                  const full = !on && picked.length >= MAX_STUDENTS
+
+              <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))' }}>
+                {Array.from({ length: MAX_STUDENTS }, (_, i) => {
+                  const id = picked[i]
+                  if (!id) {
+                    return (
+                      <div key={`empty-${i}`} className="min-h-[132px] rounded-xl border-2 border-dashed border-slate-200 flex flex-col items-center justify-center gap-1 text-slate-400">
+                        <div className="text-[14px] font-bold">{i + 1}번 자리 · 비어 있음</div>
+                        <div className="text-[12.5px]">학생이 핸드폰으로 입장하면 여기 채워져요</div>
+                      </div>
+                    )
+                  }
+                  const c: any = candidates.find(x => x.id === id) ?? { id, name: '학생' }
+                  const onPhone = !!lobby[id]
                   return (
-                    <div key={c.id} className="flex flex-col gap-2.5 p-3 rounded-xl border-2"
-                      style={{ borderColor: on ? '#2563EB' : '#E2E8F0', background: on ? '#EFF6FF' : '#fff', opacity: full ? 0.5 : 1 }}>
+                    <div key={id} className="flex flex-col gap-2.5 p-3.5 rounded-xl border-2" style={{ borderColor: '#2563EB', background: '#F8FBFF' }}>
                     <div className="flex items-center gap-3">
-                      <button onClick={() => togglePick(c.id)} disabled={full}
-                        className="w-8 h-8 flex-shrink-0 rounded-lg text-[14px] font-extrabold flex items-center justify-center"
-                        style={on ? { background: '#2563EB', color: '#fff' } : { border: '2px solid #CBD5E1', color: '#94A3B8' }}
-                        aria-label={`${c.name} 선택`}>
-                        {on ? idx + 1 : ''}
-                      </button>
+                      <span className="w-8 h-8 flex-shrink-0 rounded-lg text-[14px] font-extrabold flex items-center justify-center text-white" style={{ background: '#2563EB' }}>{i + 1}</span>
                       <div className="flex-1 min-w-0">
                         <div className="text-[15px] font-bold truncate">{c.name}</div>
-                        <div className="text-[12px] text-slate-500 truncate">
-                          {c.school || ''}
-                        </div>
+                        <div className="text-[12px] text-slate-500 truncate">{[c.grade, c.school].filter(Boolean).join(' · ')}</div>
                       </div>
+                      <span className="text-[11.5px] font-bold px-2 py-1 rounded-full flex-shrink-0"
+                        style={onPhone ? { background: '#ECFDF5', color: '#047857' } : { background: '#F1F5F9', color: '#64748B' }}>
+                        {onPhone ? '핸드폰 입장' : '직접 추가'}
+                      </span>
+                      <button onClick={() => togglePick(id)} aria-label={`${c.name} 빼기`}
+                        className="w-8 h-8 flex-shrink-0 rounded-lg border border-slate-300 bg-white text-slate-500 text-[15px] font-bold">×</button>
                     </div>
-                    {on && (
-                      <div className="grid gap-1.5 pl-11" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
-                        <input value={tgOf(c.id).univ} list="live-univs"
-                          onChange={e => setTg(c.id, { univ: e.target.value, major: '', track: '' })}
-                          placeholder={pastLoading ? '대학 불러오는 중…' : '지원 대학 (검색)'} aria-label={`${c.name} 지원 대학`}
-                          className="h-10 min-w-0 border border-slate-300 rounded-lg px-2.5 text-[13px] bg-white" />
+                    {(
+                      <div className="grid gap-1.5" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+                        <UnivPicker value={tgOf(c.id).univ} list={univList} loading={pastLoading} label={`${c.name} 지원 대학`}
+                          onPick={u => setTg(c.id, { univ: u, major: '', track: '' })} />
                         <select value={tgOf(c.id).major} disabled={!pastIdx[tgOf(c.id).univ]}
                           onChange={e => setTg(c.id, { major: e.target.value, track: '' })} aria-label={`${c.name} 학과`}
                           className="h-10 min-w-0 border border-slate-300 rounded-lg px-2 text-[13px] bg-white disabled:bg-slate-50 disabled:text-slate-400">
@@ -1152,15 +1302,15 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
                         </select>
                       </div>
                     )}
-                    {on && !tgReady(c.id) && (
-                      <div className="pl-11 text-[12px]" style={{ color: tgOf(c.id).univ && !pastIdx[tgOf(c.id).univ] && !pastLoading ? '#B45309' : '#94A3B8' }}>
+                    {!tgReady(c.id) && (
+                      <div className="text-[12px]" style={{ color: tgOf(c.id).univ && !pastIdx[tgOf(c.id).univ] && !pastLoading ? '#B45309' : '#94A3B8' }}>
                         {tgOf(c.id).univ && !pastIdx[tgOf(c.id).univ] && !pastLoading
                           ? '기출문제가 있는 대학 목록에서 골라 주세요'
                           : '대학과 학과를 고르면 질문을 고를 수 있어요'}
                       </div>
                     )}
-                    {on && tgReady(c.id) && (
-                      <div className="flex items-center gap-1.5 flex-wrap pl-11">
+                    {tgReady(c.id) && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-[12px] text-slate-500 mr-0.5">질문</span>
                         <SrcPicker src={srcOf(c.id)} sgHave={sgCount[c.id]} pastHave={pastCountOf(c.id)} onChange={p => changeSrc(c.id, p)} />
                         <span className="text-[12px] text-slate-500">총 {1 + countOf(srcOf(c.id))}문항</span>
@@ -1179,8 +1329,23 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
                     </div>
                   )
                 })}
-                {candidates.length === 0 && <div className="text-[13px] text-slate-400">{grade} 학생이 없어요.</div>}
               </div>
+
+              {/* 핸드폰 없이 온 학생 — 원장이 직접 넣기 */}
+              {picked.length < MAX_STUDENTS && (
+                <details className="rounded-xl bg-slate-50 px-4 py-3">
+                  <summary className="cursor-pointer text-[13px] font-bold text-slate-600">핸드폰 없는 학생 직접 넣기 ({grade})</summary>
+                  <div className="flex gap-1.5 flex-wrap mt-3">
+                    {candidates.filter(c => !picked.includes(c.id)).map(c => (
+                      <button key={c.id} onClick={() => togglePick(c.id)}
+                        className="h-9 px-3 rounded-full border border-slate-300 bg-white text-[13px] font-semibold text-slate-700 hover:border-blue-400">
+                        + {c.name}
+                      </button>
+                    ))}
+                    {candidates.filter(c => !picked.includes(c.id)).length === 0 && <span className="text-[12.5px] text-slate-400">더 넣을 {grade} 학생이 없어요</span>}
+                  </div>
+                </details>
+              )}
             </div>
 
             {(resumeExams?.length ?? 0) > 0 && (
@@ -1207,7 +1372,6 @@ export default function LiveInterview({ grade, onClose, onPick, resumeExams }: {
 
             <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col gap-3">
               <div className="text-[16px] font-bold">조 이름</div>
-              <datalist id="live-univs">{univList.map(u => <option key={u} value={u} />)}</datalist>
               <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
                 <input value={group} onChange={e => setGroup(e.target.value)} aria-label="조 이름" placeholder="예: 1조"
                   className="h-11 border border-slate-300 rounded-lg px-3 text-[14px] text-ink" />

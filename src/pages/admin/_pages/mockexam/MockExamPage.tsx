@@ -3,11 +3,12 @@
 //   · 현장 모의면접 시작 (학생 최대 6명 · 녹음 · AI가 받아 적고 나누고 피드백)
 //   · 학생별 결과 목록 → 누르면 오른쪽에서 AI 피드백 확인 · 고쳐서 학생에게 보내기
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { supabase } from '@/lib/supabase'
 import { useAcademyStudents } from '@/pages/admin/_hooks/useAcademyStudents'
 import LiveInterview from '@/pages/admin/_pages/mockexam/LiveInterview'
+import SchoolAnalysisCard, { analyzeSchool, type SchoolAnalysis } from '@/pages/admin/_pages/mockexam/SchoolAnalysisCard'
 
 const THEME = {
   accent: '#2563EB',
@@ -158,11 +159,194 @@ function ConceptHabits({ fb }: { fb: any }) {
   )
 }
 
+
+// ─────────────────────────────────────────────
+// 면접 전체 진단 카드 (bkurs-voice 와 같은 구성)
+//   총평 → [진로·학과 일관성 | 답변들이 실제로 한 이야기] → 반복되는 문제 → [먼저 고칠 것 | 잘한 점] → 질문별 한 줄
+//   Q 버튼을 누르면 아래 질문으로 이동
+// ─────────────────────────────────────────────
+const FIT_STYLE: Record<string, { bg: string; color: string }> = {
+  '맞음': { bg: '#EAF1FF', color: '#0A5CFF' },
+  '부분': { bg: '#FFF4E5', color: '#B45309' },
+  '어긋남': { bg: '#FDECEC', color: '#C2410C' },
+}
+const VERDICT_STYLE: Record<string, { bg: string; color: string }> = {
+  '좋음': { bg: '#EAF1FF', color: '#0A5CFF' },
+  '보완': { bg: '#FFF4E5', color: '#B45309' },
+  '어긋남': { bg: '#FDECEC', color: '#C2410C' },
+}
+const THEME_COLORS = ['#0A5CFF', '#E8622C', '#64748B', '#94A3B8', '#CBD5E1']
+
+function QChips({ qs, onPick }: { qs?: number[]; onPick: (no: number) => void }) {
+  if (!qs?.length) return null
+  return (
+    <span className="inline-flex gap-1 flex-wrap">
+      {qs.map(n => (
+        <button key={n} onClick={() => onPick(n)}
+          className="text-[10.5px] font-bold px-1.5 py-0.5 rounded-md bg-white border border-slate-200 text-slate-600 hover:border-blue-400 hover:text-blue-600">
+          Q{n}
+        </button>
+      ))}
+    </span>
+  )
+}
+
+function OverallCard({ o, answered, department, busy, onRun, onPick }: {
+  o: any
+  answered: number
+  department?: string
+  busy: boolean
+  onRun: () => void
+  onPick: (no: number) => void
+}) {
+  const [open, setOpen] = useState(true)
+  const stale = o && typeof o.answered === 'number' && o.answered !== answered
+  const fit = FIT_STYLE[o?.fit?.level] ?? FIT_STYLE['부분']
+
+  return (
+    <div className="bg-white border border-line rounded-2xl px-5 py-4 flex flex-col gap-4">
+      {/* 머리 */}
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="flex flex-col gap-1 min-w-0">
+          <div className="text-[11px] font-extrabold tracking-[0.12em] text-blue-600">OVERALL · 면접 전체 진단</div>
+          {o
+            ? <div className="text-[18px] font-extrabold text-ink leading-[1.45]">{o.headline}</div>
+            : <div className="text-[14px] font-bold text-ink">{busy ? '면접 전체를 보고 있어요 · 20~40초' : '아직 진단 전이에요'}</div>}
+          <div className="text-[11.5px] text-ink-muted">
+            {o?.at ? `${new Date(o.at).toLocaleString('ko-KR')} · ` : ''}답변 {o?.answered ?? answered}개 기준
+          </div>
+        </div>
+        <div className="flex gap-1.5 flex-shrink-0">
+          {o && (
+            <button onClick={() => setOpen(v => !v)}
+              className="px-3 py-2 rounded-lg text-[12.5px] font-semibold border border-line bg-white text-ink-secondary">
+              {open ? '접기' : '펼치기'}
+            </button>
+          )}
+          <button onClick={onRun} disabled={busy || answered === 0}
+            className="px-3.5 py-2 rounded-lg text-[12.5px] font-extrabold text-white disabled:opacity-40" style={{ background: '#0A5CFF' }}>
+            {busy ? '진단 중…' : o ? '다시 진단' : '진단하기'}
+          </button>
+        </div>
+      </div>
+
+      {stale && !busy && (
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5">
+          <div className="text-[12.5px] text-amber-800">진단 뒤에 답변이 {o.answered}개 → {answered}개로 바뀌었어요.</div>
+          <button onClick={onRun} className="px-3 py-1.5 rounded-lg text-[12px] font-bold bg-white border border-amber-300 text-amber-800">새 답변 넣어 다시 진단</button>
+        </div>
+      )}
+
+      {o && open && (
+        <>
+          {/* 총평 */}
+          {o.review && (
+            <div className="rounded-xl bg-slate-50 px-4 py-3.5 flex flex-col gap-1.5">
+              <div className="text-[12.5px] font-extrabold text-ink">총평</div>
+              <div className="text-[13.5px] leading-[1.85] text-slate-700">{o.review}</div>
+            </div>
+          )}
+
+          {/* 진로 · 학과 일관성 | 답변들이 실제로 한 이야기 */}
+          <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
+            <div className="rounded-xl border border-line px-4 py-3.5 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[13px] font-extrabold text-ink">진로 · 학과 일관성</div>
+                <span className="text-[12px] font-extrabold px-2.5 py-1 rounded-lg" style={{ background: fit.bg, color: fit.color }}>{o.fit?.level}</span>
+              </div>
+              <div className="flex flex-col gap-1 text-[12.5px]">
+                <div><span className="text-ink-muted">학생이 말한 목표 </span><b className="text-ink">{o.statedGoal || '답변에서 말하지 않았어요'}</b></div>
+                <div><span className="text-ink-muted">지원 학과 </span><b className="text-ink">{department || '미입력'}</b></div>
+              </div>
+              <div className="text-[13px] leading-[1.75] text-slate-700">{o.fit?.summary}</div>
+            </div>
+
+            <div className="rounded-xl border border-line px-4 py-3.5 flex flex-col gap-2.5">
+              <div className="text-[13px] font-extrabold text-ink">답변들이 실제로 한 이야기</div>
+              {!!o.themes?.length && (
+                <div className="flex h-3 rounded-full overflow-hidden">
+                  {o.themes.map((t: any, i: number) => (
+                    <div key={t.label + i} style={{ width: `${t.share}%`, background: THEME_COLORS[i % THEME_COLORS.length] }} />
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-col gap-2">
+                {(o.themes ?? []).map((t: any, i: number) => (
+                  <div key={t.label + i} className="flex items-center gap-2 flex-wrap">
+                    <span className="w-2.5 h-2.5 rounded-sm flex-shrink-0" style={{ background: THEME_COLORS[i % THEME_COLORS.length] }} />
+                    <span className="text-[13px] font-bold text-ink">{t.label}</span>
+                    <span className="text-[12px] text-ink-muted">{t.share}%</span>
+                    <QChips qs={t.qs} onPick={onPick} />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 반복되는 문제 */}
+          {!!o.issues?.length && (
+            <div className="rounded-xl border border-line px-4 py-3.5 flex flex-col gap-3">
+              <div className="text-[13px] font-extrabold text-ink">여러 답변에서 반복되는 문제</div>
+              {o.issues.map((x: any, i: number) => (
+                <div key={i} className="flex flex-col gap-1 pl-3" style={{ borderLeft: '3px solid #FDBA74' }}>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[13px] font-bold text-ink">{x.title}</span>
+                    <QChips qs={x.qs} onPick={onPick} />
+                  </div>
+                  <div className="text-[12.5px] leading-[1.7] text-slate-600">{x.detail}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 먼저 고칠 것 | 잘한 점 */}
+          <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
+            <div className="rounded-xl border border-line px-4 py-3.5 flex flex-col gap-2.5">
+              <div className="text-[13px] font-extrabold text-ink">다음 면접 전까지 먼저 고칠 것</div>
+              {(o.priorities ?? []).map((p: string, i: number) => (
+                <div key={i} className="flex gap-2.5">
+                  <span className="w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-extrabold text-white flex-shrink-0" style={{ background: '#E8622C' }}>{i + 1}</span>
+                  <span className="text-[13px] leading-[1.7] text-slate-700">{p}</span>
+                </div>
+              ))}
+            </div>
+            <div className="rounded-xl border border-line px-4 py-3.5 flex flex-col gap-2.5">
+              <div className="text-[13px] font-extrabold text-ink">살릴 강점</div>
+              {(o.strengths ?? []).length
+                ? o.strengths.map((t: string, i: number) => <div key={i} className="text-[13px] leading-[1.7] text-slate-700">· {t}</div>)
+                : <div className="text-[12.5px] text-ink-muted">아직 뚜렷한 강점을 찾기 어려워요</div>}
+            </div>
+          </div>
+
+          {/* 질문별 한 줄 */}
+          {!!o.perQuestion?.length && (
+            <div className="rounded-xl border border-line px-4 py-3 flex flex-col gap-1">
+              <div className="text-[13px] font-extrabold text-ink pb-1">질문별 한 줄 <span className="text-[11.5px] font-medium text-ink-muted">누르면 그 질문으로 가요</span></div>
+              {o.perQuestion.map((p: any) => {
+                const vs = VERDICT_STYLE[p.verdict] ?? VERDICT_STYLE['보완']
+                return (
+                  <button key={p.no} onClick={() => onPick(p.no)}
+                    className="flex items-center gap-2.5 text-left rounded-lg px-2 py-2 hover:bg-slate-50">
+                    <span className="text-[11px] font-bold text-slate-500 w-7 flex-shrink-0">Q{p.no}</span>
+                    <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-md flex-shrink-0" style={{ background: vs.bg, color: vs.color }}>{p.verdict}</span>
+                    <span className="text-[12.5px] text-slate-700 leading-[1.55]">{p.note}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
 // 학생 답변 한 개(본 질문 + 꼬리질문) — 선생님 확인 패널
-function LiveAnswerPanel({ q, tails, student, onChanged }: {
+function LiveAnswerPanel({ q, tails, student, exam, onChanged }: {
   q: any
   tails: any[]
   student: any
+  exam: any
   onChanged: () => void
 }) {
   const name: string = student?.name || '학생'
@@ -179,6 +363,32 @@ function LiveAnswerPanel({ q, tails, student, onChanged }: {
   }, [q.id, q.ai_feedback, q.teacher_feedback])
 
   const sent = !!q.feedback_sent_at
+
+  // 학교 기준 분석 — 질문을 열면 답변이 있고 아직 분석이 없을 때 한 번 자동으로
+  const [school, setSchool] = useState<{ a?: SchoolAnalysis; loading?: boolean; error?: string }>({})
+  const autoRan = useRef<string | null>(null)
+  const schoolA: SchoolAnalysis | undefined = school.a ?? (fb as any)?.school
+  const runSchool = async () => {
+    if (!exam?.target_univ || !q.student_answer?.trim()) return
+    setSchool({ loading: true })
+    try {
+      const a = await analyzeSchool({
+        rowId: q.id, university: exam.target_univ, department: exam.target_major || '',
+        question: q.question_text || '', answer: q.student_answer, questionType: q.type || '', studentId: exam.student_id,
+      })
+      setSchool({ a })
+      onChanged()
+    } catch (e: any) {
+      setSchool({ error: e?.message || String(e) })
+    }
+  }
+  useEffect(() => {
+    setSchool({})
+    if (autoRan.current === q.id) return
+    if (!exam?.target_univ || !q.student_answer?.trim() || (q.ai_feedback as any)?.school) return
+    autoRan.current = q.id
+    void runSchool()
+  }, [q.id])
 
   const flip = (i: number) => {
     setLines(prev => prev.map((l, k) => (k === i ? { ...l, who: l.who === 'student' ? 'interviewer' : 'student' } : l)))
@@ -200,7 +410,7 @@ function LiveAnswerPanel({ q, tails, student, onChanged }: {
       const { error: upErr } = await supabase.from('high_mock_exam_questions').update({
         transcript: data.lines,
         student_answer: data.answerText,
-        ai_feedback: { ...data.feedback, charsPerMin: fb?.charsPerMin ?? data.feedback?.charsPerMin ?? null, conceptText: (fb as any)?.conceptText ?? null },
+        ai_feedback: { ...data.feedback, charsPerMin: fb?.charsPerMin ?? data.feedback?.charsPerMin ?? null, conceptText: (fb as any)?.conceptText ?? null, school: (fb as any)?.school ?? undefined },
       }).eq('id', q.id)
       if (upErr) throw upErr
       setText(draftFeedback(data.feedback, name))
@@ -308,6 +518,24 @@ function LiveAnswerPanel({ q, tails, student, onChanged }: {
         <div className="border border-dashed border-line rounded-xl px-4 py-3.5 text-[12px] text-ink-muted">AI 피드백이 아직 없어요.</div>
       )}
 
+      {/* 학교 기준 분석 */}
+      <div className="border border-line rounded-xl px-4 py-3.5 flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <div className="text-[13px] font-extrabold text-ink">학교 기준 분석</div>
+            <div className="text-[11.5px] text-ink-muted">{exam?.target_univ ? `${exam.target_univ} ${exam.target_major || ''} 평가 기준으로 이 답변을 봤어요` : '면접 설정에 지원 대학이 없어서 분석할 수 없어요'}</div>
+          </div>
+          {exam?.target_univ && q.student_answer?.trim() && !school.loading && (
+            <button onClick={runSchool} className="px-3 py-1.5 rounded-lg text-[12px] font-semibold border border-line bg-white text-ink-secondary">
+              {schoolA ? '다시 분석' : '분석하기'}
+            </button>
+          )}
+        </div>
+        {!q.student_answer?.trim()
+          ? <div className="text-[12.5px] text-ink-muted">학생 답변이 비어 있어요. 위 대화에서 학생 말의 이름표가 '면접관'으로 되어 있으면 눌러서 바꾼 뒤 'AI 피드백 다시 받기'를 해 주세요.</div>
+          : <SchoolAnalysisCard a={schoolA} loading={school.loading} error={school.error} onRetry={runSchool} />}
+      </div>
+
       {/* 꼬리질문 */}
       {tails.length > 0 && (
         <div className="border border-line rounded-xl px-4 py-3.5 flex flex-col gap-3">
@@ -370,6 +598,61 @@ function ExamReview({ exam, student, onChanged }: { exam: any; student: any; onC
   const avg = useMemo(() => averageTags(questions.filter(isLive)), [questions])
   const ev = (exam.teacher_eval ?? {}) as { eye?: string; posture?: string; confidence?: string; memo?: string }
   const [sendingAll, setSendingAll] = useState(false)
+
+  // 면접 전체 진단 — 학생을 열면 자동으로, 답변 수가 바뀌면 다시 (mock-overall-analyze)
+  const answeredMains = mains.filter(q => q.student_answer?.trim())
+  const [ovLocal, setOvLocal] = useState<any>(null)
+  useEffect(() => { setOvLocal(null) }, [exam.id])
+  const overall = ovLocal ?? exam.overall_analysis ?? null
+  const [overallBusy, setOverallBusy] = useState(false)
+  const runOverall = async () => {
+    if (!answeredMains.length) return
+    setOverallBusy(true)
+    try {
+      const items = mains.map((q, i) => ({
+        no: i + 1,
+        type: q.type || '',
+        question: q.question_text || '',
+        answer: q.student_answer || '',
+        tails: questions.filter(t => t.parent_id === q.id && t.student_answer)
+          .sort((a, b) => (a.tail_index || 0) - (b.tail_index || 0))
+          .map(t => ({ question: t.question_text || '', answer: t.student_answer || '' })),
+      }))
+      const { data, error } = await supabase.functions.invoke('mock-overall-analyze', {
+        body: { university: exam.target_univ || '', department: exam.target_major || '', studentId: exam.student_id, items },
+      })
+      if (error) throw error
+      if (!data?.success) throw new Error(data?.error || '전체 진단 실패')
+      const at = new Date().toISOString()
+      const saved = { ...data.overall, answered: answeredMains.length, at }
+      const { error: upErr } = await supabase.from('high_mock_exam')
+        .update({ overall_analysis: saved, overall_analyzed_at: at }).eq('id', exam.id)
+      if (upErr) throw upErr
+      setOvLocal(saved)
+      refresh()
+    } catch (e: any) {
+      alert(`전체 진단 실패: ${e.message || e}`)
+    } finally {
+      setOverallBusy(false)
+    }
+  }
+  // 자동 진단: 결과가 없거나, 진단 때 답변 수와 지금 답변 수가 다를 때 한 번
+  const autoOv = useRef<string | null>(null)
+  useEffect(() => {
+    if (!answeredMains.length || overallBusy) return
+    const key = `${exam.id}:${answeredMains.length}`
+    if (autoOv.current === key) return
+    const o = exam.overall_analysis
+    if (o && (typeof o.answered !== 'number' || o.answered === answeredMains.length)) { autoOv.current = key; return }
+    autoOv.current = key
+    void runOverall()
+  }, [exam.id, answeredMains.length, exam.overall_analysis])
+  const pickQ = (no: number) => {
+    const m = mains[no - 1]
+    if (!m) return
+    setSelId(m.id)
+    document.getElementById('mock-q-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   const sendAll = async () => {
     if (!waiting.length) return
@@ -438,7 +721,11 @@ function ExamReview({ exam, student, onChanged }: { exam: any; student: any; onC
         </div>
       </div>
 
-      <div className="flex gap-3 items-start flex-wrap">
+      {/* 면접 전체 진단 */}
+      <OverallCard o={overall} answered={answeredMains.length} department={exam.target_major}
+        busy={overallBusy} onRun={runOverall} onPick={pickQ} />
+
+      <div id="mock-q-panel" className="flex gap-3 items-start flex-wrap scroll-mt-4">
         {/* 질문 목록 */}
         <div className="w-[250px] flex-shrink-0 bg-white border border-line rounded-2xl p-3 flex flex-col gap-1.5">
           <div className="px-1 pb-1">
@@ -470,7 +757,7 @@ function ExamReview({ exam, student, onChanged }: { exam: any; student: any; onC
         {/* 확인 패널 */}
         <div className="flex-1 min-w-[360px] bg-white border border-line rounded-2xl flex flex-col max-h-[calc(100vh-260px)] overflow-hidden">
           {sel
-            ? <LiveAnswerPanel q={sel} tails={tails} student={student} onChanged={refresh} />
+            ? <LiveAnswerPanel q={sel} tails={tails} student={student} exam={exam} onChanged={refresh} />
             : <div className="flex-1 flex items-center justify-center text-ink-muted text-[13px] py-16">질문을 골라 주세요</div>}
         </div>
       </div>
